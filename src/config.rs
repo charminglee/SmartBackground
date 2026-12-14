@@ -9,9 +9,10 @@ use smart_background_protocol::DEFAULT_PIPE_NAME;
 use tracing::warn;
 
 const DEFAULT_ROTATION_INTERVAL_SECS: u64 = 10;
+const DEFAULT_SCORE_THRESHOLD: f32 = 0.25;
 
 /// SmartBackground 运行配置（默认位于 `~/.smart-background/config.toml`）。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
     /// 背景图库根目录（优先扫描数值命名子目录，若无则平铺扫描当前目录）。
@@ -24,6 +25,12 @@ pub struct AppConfig {
     pub rotation_interval_secs: u64,
     /// Windows 命名管道名称。
     pub pipe_name: String,
+    /// ONNX 模型目录（默认 `~/.smart-background/models/`）。
+    pub models_dir: Option<PathBuf>,
+    /// 推理设备选择：`auto`（自动显存判定 DirectML／CPU）、`directml` 或 `cpu`。
+    pub device: String,
+    /// 姿态检测人物置信度阈值。
+    pub score_threshold: f32,
 }
 
 impl Default for AppConfig {
@@ -34,6 +41,9 @@ impl Default for AppConfig {
             use_test_images: false,
             rotation_interval_secs: DEFAULT_ROTATION_INTERVAL_SECS,
             pipe_name: DEFAULT_PIPE_NAME.to_string(),
+            models_dir: None,
+            device: "auto".to_string(),
+            score_threshold: DEFAULT_SCORE_THRESHOLD,
         }
     }
 }
@@ -42,6 +52,13 @@ impl AppConfig {
     /// 返回规范化后的轮换间隔（至少 1 秒）。
     pub fn effective_rotation_secs(&self) -> u64 {
         self.rotation_interval_secs.max(1)
+    }
+
+    /// 返回实际使用的 ONNX 模型目录。
+    pub fn effective_models_dir(&self) -> PathBuf {
+        self.models_dir
+            .clone()
+            .unwrap_or_else(|| home_dir().join("models"))
     }
 }
 

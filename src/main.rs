@@ -1,7 +1,6 @@
 //! SmartBackground 独立背景服务入口。
 
 use std::path::PathBuf;
-use std::sync::Arc;
 
 use anyhow::Result;
 use clap::Parser;
@@ -14,7 +13,7 @@ use tracing_subscriber::util::SubscriberInitExt;
 use smart_background::carousel::spawn_carousel;
 use smart_background::config::{default_config_path, load_or_create_config, logs_dir};
 use smart_background::ipc_server::serve_named_pipe;
-use smart_background::vision::SaliencyDetector;
+use smart_background::vision::build_detector;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -28,6 +27,12 @@ struct Cli {
     /// 临时覆盖背景图库目录。
     #[arg(long)]
     images_dir: Option<PathBuf>,
+    /// 临时覆盖 ONNX 模型目录。
+    #[arg(long)]
+    models_dir: Option<PathBuf>,
+    /// 临时覆盖推理设备（auto／directml／cpu）。
+    #[arg(long)]
+    device: Option<String>,
     /// 临时覆盖命名管道名称。
     #[arg(long)]
     pipe: Option<String>,
@@ -68,6 +73,12 @@ async fn main() -> Result<()> {
     if let Some(dir) = cli.images_dir {
         config.images_dir = Some(dir);
     }
+    if let Some(dir) = cli.models_dir {
+        config.models_dir = Some(dir);
+    }
+    if let Some(device) = cli.device {
+        config.device = device;
+    }
     if let Some(pipe) = cli.pipe {
         config.pipe_name = pipe;
     }
@@ -78,9 +89,10 @@ async fn main() -> Result<()> {
     info!("========== SmartBackground 服务启动 ==========");
     info!("配置文件：{}", config_path.display());
     info!("命名管道：{}", config.pipe_name);
+    info!("模型目录：{}", config.effective_models_dir().display());
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    let detector = Arc::new(SaliencyDetector);
+    let detector = build_detector(&config);
     let carousel = spawn_carousel(config.clone(), detector, shutdown_rx.clone());
 
     let ctrl_c_tx = shutdown_tx.clone();
