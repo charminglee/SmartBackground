@@ -1,0 +1,15 @@
+[package]
+name = "smart-background-protocol"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+tokio-io = ["dep:tokio"]
+
+[dependencies]
+postcard = { workspace = true }
+serde = { workspace = true }
+thiserror = { workspace = true }
+tokio = { version = "1.54", features = ["io-util"], optional = true }
