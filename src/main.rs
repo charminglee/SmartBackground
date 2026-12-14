@@ -1,0 +1,102 @@
+//! SmartBackground 独立背景服务入口。
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use anyhow::Result;
+use clap::Parser;
+use tokio::sync::watch;
+use tracing::{error, info};
+use tracing_subscriber::EnvFilter;
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::util::SubscriberInitExt;
+
+use smart_background::carousel::spawn_carousel;
+use smart_background::config::{default_config_path, load_or_create_config, logs_dir};
+use smart_background::ipc_server::serve_named_pipe;
+use smart_background::vision::SaliencyDetector;
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "smart-background",
+    about = "SmartBackground 独立背景轮播与视觉裁剪服务"
+)]
+struct Cli {
+    /// 指定配置文件路径（缺省读取 ~/.smart-background/config.toml）。
+    #[arg(long)]
+    config: Option<PathBuf>,
+    /// 临时覆盖背景图库目录。
+    #[arg(long)]
+    images_dir: Option<PathBuf>,
+    /// 临时覆盖命名管道名称。
+    #[arg(long)]
+    pipe: Option<String>,
+    /// 临时覆盖自动轮换间隔（秒）。
+    #[arg(long)]
+    rotation_interval: Option<u64>,
+}
+
+fn init_logging() -> Result<tracing_appender::non_blocking::WorkerGuard> {
+    let dir = logs_dir();
+    std::fs::create_dir_all(&dir)?;
+    let file_appender = tracing_appender::rolling::never(&dir, "smart-background.log");
+    let (non_blocking, guard) = tracing_appender::non_blocking(file_appender);
+
+    let filter = EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| EnvFilter::new("smart_background=info"));
+
+    tracing_subscriber::registry()
+        .with(filter)
+        .with(tracing_subscriber::fmt::layer().with_target(false))
+        .with(
+            tracing_subscriber::fmt::layer()
+                .with_ansi(false)
+                .with_target(false)
+                .with_writer(non_blocking),
+        )
+        .init();
+    Ok(guard)
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let _log_guard = init_logging()?;
+    let cli = Cli::parse();
+
+    let config_path = cli.config.unwrap_or_else(default_config_path);
+    let mut config = load_or_create_config(&config_path)?;
+    if let Some(dir) = cli.images_dir {
+        config.images_dir = Some(dir);
+    }
+    if let Some(pipe) = cli.pipe {
+        config.pipe_name = pipe;
+    }
+    if let Some(secs) = cli.rotation_interval {
+        config.rotation_interval_secs = secs;
+    }
+
+    info!("========== SmartBackground 服务启动 ==========");
+    info!("配置文件：{}", config_path.display());
+    info!("命名管道：{}", config.pipe_name);
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let detector = Arc::new(SaliencyDetector);
+    let carousel = spawn_carousel(config.clone(), detector, shutdown_rx.clone());
+
+    let ctrl_c_tx = shutdown_tx.clone();
+    tokio::spawn(async move {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            info!("收到退出信号，正在停止 SmartBackground 服务……");
+            let _ = ctrl_c_tx.send(true);
+        }
+    });
+
+    if let Err(error) = serve_named_pipe(config.pipe_name, carousel, shutdown_rx).await {
+        error!("{error:#}");
+        let _ = shutdown_tx.send(true);
+        return Err(error);
+    }
+
+    info!("SmartBackground 服务已正常退出");
+    Ok(())
+}
