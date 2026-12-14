@@ -1,15 +1,20 @@
 //! SmartBackground Stage 2 真实 ONNX 推理回归测试（验证 YOLO26x-Pose ＋ ConvNeXt-Tiny 精度与耗时）。
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use smart_background::config::home_dir;
+use smart_background::config::resolve_default_models_dir;
 use smart_background::vision::pose::OrientationClass;
 use smart_background::vision::{OrtVisualDetector, VisualDetector};
 use smart_background_protocol::ViewportSize;
 
 #[test]
 fn real_onnx_detects_front_and_back_samples_with_debug_overlay() {
-    let models_dir = home_dir().join("models");
+    let release_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("release");
+    let models_dir = if release_dir.join("yolo26x-pose.onnx").is_file() {
+        release_dir
+    } else {
+        resolve_default_models_dir()
+    };
     if !models_dir.join("yolo26x-pose.onnx").is_file() {
         println!(
             "跳过真实 ONNX 回归测试：未找到模型目录 {}",

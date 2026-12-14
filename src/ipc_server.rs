@@ -1,23 +1,26 @@
 //! Windows 命名管道多客户端服务端（首实例单例锁 ＋ 全双工二进制帧会话）。
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use smart_background_protocol::async_io::{read_frame, write_frame};
 use smart_background_protocol::{ClientMsg, PROTOCOL_VERSION, ServerEvent};
 use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{Notify, mpsc, watch};
 use tracing::{debug, info, warn};
 
 use crate::carousel::CarouselHandle;
 
 static NEXT_CLIENT_ID: AtomicU64 = AtomicU64::new(1);
 
-/// 启动 Windows 命名管道监听循环，直至 `shutdown_rx` 变为 `true`。
+/// 启动 Windows 命名管道监听循环，直至 `shutdown_rx` 变为 `true` 或触发空闲退出。
 pub async fn serve_named_pipe(
     pipe_name: String,
     carousel: CarouselHandle,
     mut shutdown_rx: watch::Receiver<bool>,
+    idle_exit_secs: Option<u64>,
 ) -> Result<()> {
     // 首个管道实例启用 first_pipe_instance，防止同名后台服务重复启动。
     let mut server = match ServerOptions::new()
@@ -31,13 +34,45 @@ pub async fn serve_named_pipe(
     };
     info!("命名管道服务端已就绪：{pipe_name}");
 
+    let active_clients = Arc::new(AtomicUsize::new(0));
+    let activity_notify = Arc::new(Notify::new());
+    let idle_duration = idle_exit_secs.filter(|&s| s > 0).map(Duration::from_secs);
+
     loop {
+        let idle_sleep = async {
+            if let Some(limit) = idle_duration {
+                loop {
+                    if active_clients.load(Ordering::Acquire) == 0 {
+                        tokio::select! {
+                            _ = tokio::time::sleep(limit) => {
+                                if active_clients.load(Ordering::Acquire) == 0 {
+                                    return;
+                                }
+                            }
+                            _ = activity_notify.notified() => {}
+                        }
+                    } else {
+                        activity_notify.notified().await;
+                    }
+                }
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
+
         let connected = tokio::select! {
             _ = shutdown_rx.changed() => {
                 if *shutdown_rx.borrow() {
                     break;
                 }
                 continue;
+            }
+            _ = idle_sleep => {
+                info!(
+                    "所有客户端已断开且空闲超过 {} 秒，服务自动退出",
+                    idle_exit_secs.unwrap_or(0)
+                );
+                break;
             }
             result = server.connect() => result,
         };
@@ -51,8 +86,14 @@ pub async fn serve_named_pipe(
         let client_id = NEXT_CLIENT_ID.fetch_add(1, Ordering::Relaxed);
         let client_carousel = carousel.clone();
         let client_shutdown = shutdown_rx.clone();
+        let clients_counter = Arc::clone(&active_clients);
+        let clients_notify = Arc::clone(&activity_notify);
+        clients_counter.fetch_add(1, Ordering::AcqRel);
+        clients_notify.notify_waiters();
         tokio::spawn(async move {
             handle_client(client_id, active_pipe, client_carousel, client_shutdown).await;
+            clients_counter.fetch_sub(1, Ordering::AcqRel);
+            clients_notify.notify_waiters();
         });
 
         // 立刻创建下一个待命实例以承接并发客户端连接。

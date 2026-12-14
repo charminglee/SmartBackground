@@ -67,7 +67,7 @@ async fn end_to_end_named_pipe_handshake_next_viewport_debug_and_suspend() {
     let carousel = spawn_carousel(config, Arc::new(SaliencyDetector), shutdown_rx.clone());
     let server_pipe = pipe_name.clone();
     let server_task = tokio::spawn(async move {
-        serve_named_pipe(server_pipe, carousel, shutdown_rx)
+        serve_named_pipe(server_pipe, carousel, shutdown_rx, None)
             .await
             .unwrap();
     });
@@ -214,7 +214,7 @@ async fn rejects_mismatched_protocol_version() {
     let carousel = spawn_carousel(config, Arc::new(SaliencyDetector), shutdown_rx.clone());
     let server_pipe = pipe_name.clone();
     let server_task = tokio::spawn(async move {
-        serve_named_pipe(server_pipe, carousel, shutdown_rx)
+        serve_named_pipe(server_pipe, carousel, shutdown_rx, None)
             .await
             .unwrap();
     });

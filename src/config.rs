@@ -25,7 +25,7 @@ pub struct AppConfig {
     pub rotation_interval_secs: u64,
     /// Windows 命名管道名称。
     pub pipe_name: String,
-    /// ONNX 模型目录（默认 `~/.smart-background/models/`）。
+    /// ONNX 模型目录（缺省直接查找可执行文件同级目录或其旁边的 `models/`）。
     pub models_dir: Option<PathBuf>,
     /// 推理设备选择：`auto`（自动显存判定 DirectML／CPU）、`directml` 或 `cpu`。
     pub device: String,
@@ -54,12 +54,44 @@ impl AppConfig {
         self.rotation_interval_secs.max(1)
     }
 
-    /// 返回实际使用的 ONNX 模型目录。
+    /// 返回实际使用的 ONNX 模型目录：优先显式配置，否则直接查找 exe 旁边。
     pub fn effective_models_dir(&self) -> PathBuf {
-        self.models_dir
-            .clone()
-            .unwrap_or_else(|| home_dir().join("models"))
+        if let Some(dir) = &self.models_dir {
+            return dir.clone();
+        }
+        resolve_default_models_dir()
     }
+}
+
+fn has_model_files(dir: &Path) -> bool {
+    dir.join("manifest.json").is_file() || dir.join("yolo26x-pose.onnx").is_file()
+}
+
+/// 默认模型目录解析：优先可执行文件同级目录，其次同级 `models/`，开发期兼容工作区 `release/`。
+pub fn resolve_default_models_dir() -> PathBuf {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|path| path.parent().map(Path::to_path_buf));
+
+    if let Some(dir) = &exe_dir {
+        if has_model_files(dir) {
+            return dir.clone();
+        }
+        let nested = dir.join("models");
+        if has_model_files(&nested) {
+            return nested;
+        }
+    }
+
+    if let Ok(cwd) = std::env::current_dir() {
+        for candidate in [cwd.join("release"), cwd.join("models"), cwd] {
+            if has_model_files(&candidate) {
+                return candidate;
+            }
+        }
+    }
+
+    exe_dir.unwrap_or_else(|| PathBuf::from("."))
 }
 
 /// 返回服务运行根目录，支持 `SMART_BACKGROUND_HOME` 环境变量隔离。

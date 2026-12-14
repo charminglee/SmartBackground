@@ -18,7 +18,7 @@ use smart_background::vision::build_detector;
 #[derive(Debug, Parser)]
 #[command(
     name = "smart-background",
-    about = "SmartBackground 独立背景轮播与视觉裁剪服务"
+    about = "SmartBackground 独立 CLI 背景轮播与视觉裁剪服务（由其他进程按需调用）"
 )]
 struct Cli {
     /// 指定配置文件路径（缺省读取 ~/.smart-background/config.toml）。
@@ -27,7 +27,7 @@ struct Cli {
     /// 临时覆盖背景图库目录。
     #[arg(long)]
     images_dir: Option<PathBuf>,
-    /// 临时覆盖 ONNX 模型目录。
+    /// 临时覆盖 ONNX 模型目录（缺省直接查找可执行文件旁边）。
     #[arg(long)]
     models_dir: Option<PathBuf>,
     /// 临时覆盖推理设备（auto／directml／cpu）。
@@ -39,6 +39,12 @@ struct Cli {
     /// 临时覆盖自动轮换间隔（秒）。
     #[arg(long)]
     rotation_interval: Option<u64>,
+    /// 绑定调用方父进程 PID，父进程退出时自动优雅退出。
+    #[arg(long)]
+    parent_pid: Option<u32>,
+    /// 当所有客户端断开且空闲超过指定秒数时自动优雅退出。
+    #[arg(long)]
+    idle_exit_secs: Option<u64>,
 }
 
 fn init_logging() -> Result<tracing_appender::non_blocking::WorkerGuard> {
@@ -95,6 +101,16 @@ async fn main() -> Result<()> {
     let detector = build_detector(&config);
     let carousel = spawn_carousel(config.clone(), detector, shutdown_rx.clone());
 
+    if let Some(parent_pid) = cli.parent_pid {
+        let parent_tx = shutdown_tx.clone();
+        info!("已绑定调用方父进程监控：PID {parent_pid}");
+        tokio::task::spawn_blocking(move || {
+            wait_for_parent_exit(parent_pid);
+            info!("检测到调用方父进程（PID {parent_pid}）已退出，正在停止服务……");
+            let _ = parent_tx.send(true);
+        });
+    }
+
     let ctrl_c_tx = shutdown_tx.clone();
     tokio::spawn(async move {
         if tokio::signal::ctrl_c().await.is_ok() {
@@ -103,12 +119,30 @@ async fn main() -> Result<()> {
         }
     });
 
-    if let Err(error) = serve_named_pipe(config.pipe_name, carousel, shutdown_rx).await {
+    if let Err(error) =
+        serve_named_pipe(config.pipe_name, carousel, shutdown_rx, cli.idle_exit_secs).await
+    {
         error!("{error:#}");
         let _ = shutdown_tx.send(true);
         return Err(error);
     }
 
+    let _ = shutdown_tx.send(true);
     info!("SmartBackground 服务已正常退出");
     Ok(())
+}
+
+/// 阻塞等待指定 Windows 父进程句柄结束，若父进程已提前退出则立即返回。
+fn wait_for_parent_exit(pid: u32) {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{
+        INFINITE, OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+    };
+
+    if let Ok(handle) = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) } {
+        unsafe {
+            let _ = WaitForSingleObject(handle, INFINITE);
+            let _ = CloseHandle(handle);
+        }
+    }
 }

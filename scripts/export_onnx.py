@@ -127,8 +127,8 @@ def main() -> int:
     parser.add_argument(
         "--output-dir",
         type=Path,
-        default=Path.home() / ".smart-background" / "models",
-        help="导出目录（默认写入 ~/.smart-background/models）",
+        default=Path(__file__).resolve().parent.parent / "release",
+        help="导出目录（默认直接导出至 release/ 与可执行文件同级）",
     )
     parser.add_argument("--pose-imgsz", type=int, default=640, help="姿态模型静态输入边长")
     parser.add_argument("--opset", type=int, default=17, help="ONNX opset 版本")
