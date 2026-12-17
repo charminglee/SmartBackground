@@ -6,8 +6,7 @@ use std::sync::Mutex;
 use std::time::Instant;
 
 use anyhow::{Context, Result, anyhow, bail};
-use image::imageops::FilterType;
-use image::{GenericImageView as _, Rgb, RgbImage};
+use image::RgbImage;
 use ndarray::Array4;
 use ort::environment::Environment;
 use ort::ep;
@@ -19,12 +18,13 @@ use tracing::{info, warn};
 
 use crate::gallery::load_oriented_rgb;
 use crate::vision::VisualDetector;
-use crate::vision::geometry::{VisualRegion, detect_saliency_fallback};
+use crate::vision::geometry::{VisualRegion, detect_saliency_fallback, detect_saliency_rgb};
 use crate::vision::overlay::render_pose_overlay_png;
 use crate::vision::pose::{
     BodyRegions, DetectedPerson, Keypoint, ORIENTATION_CONFIDENCE_THRESHOLD, OrientationClass,
     analyze_persons_and_compute_crop,
 };
+use crate::vision::resize::resize_center;
 
 const MINIMUM_GPU_FREE_BYTES: u64 = 5 * 1024 * 1024 * 1024;
 const IMAGE_MEAN: [f32; 3] = [0.485, 0.456, 0.406];
@@ -153,8 +153,8 @@ impl OrtVisualDetector {
         let mut persons = self.run_pose(&rgb)?;
         if let Some(ori) = &self.orientation {
             for person in &mut persons {
-                if let Some(crop) = crop_rgb_clamped(&rgb, person.person_box) {
-                    match run_orientation(ori, &crop) {
+                if let Some(crop) = clamped_box(&rgb, person.person_box) {
+                    match run_orientation(ori, &rgb, crop) {
                         Ok((class, conf)) => {
                             person.orientation = class;
                             person.orientation_confidence = conf;
@@ -168,7 +168,7 @@ impl OrtVisualDetector {
         }
 
         if persons.is_empty() {
-            let mut fallback = detect_saliency_fallback(path, image_size, viewport, include_debug);
+            let mut fallback = detect_saliency_rgb(&rgb, viewport, include_debug);
             fallback.debug_status = format!(
                 "{} 未检测到人物（{:.0}ms），已回退显著性检测",
                 self.backend_label,
@@ -434,26 +434,16 @@ fn preprocess_yolo_letterbox(rgb: &RgbImage, target: u32) -> (Array4<f32>, Lette
     let left = pad_x.floor() as u32;
     let top = pad_y.floor() as u32;
 
-    let resized = image::imageops::resize(rgb, new_w, new_h, FilterType::Triangle);
-    let mut canvas = RgbImage::from_pixel(
-        target,
-        target,
-        Rgb([
-            LETTERBOX_PAD_VALUE,
-            LETTERBOX_PAD_VALUE,
-            LETTERBOX_PAD_VALUE,
-        ]),
-    );
-    image::imageops::replace(&mut canvas, &resized, left as i64, top as i64);
-
+    let resized = resize_center(rgb, (0, 0, src_w, src_h), (new_w, new_h), (new_w, new_h));
     let side = target as usize;
-    let mut tensor = Array4::<f32>::zeros((1, 3, side, side));
-    for y in 0..side {
-        for x in 0..side {
-            let p = canvas.get_pixel(x as u32, y as u32).0;
-            tensor[[0, 0, y, x]] = p[0] as f32 / 255.0;
-            tensor[[0, 1, y, x]] = p[1] as f32 / 255.0;
-            tensor[[0, 2, y, x]] = p[2] as f32 / 255.0;
+    let mut tensor = Array4::from_elem((1, 3, side, side), LETTERBOX_PAD_VALUE as f32 / 255.0);
+    let planes = tensor.as_slice_mut().unwrap();
+    for (y, row) in resized.rows().enumerate() {
+        let offset = (top as usize + y) * side + left as usize;
+        for (x, pixel) in row.enumerate() {
+            for c in 0..3 {
+                planes[c * side * side + offset + x] = pixel[c] as f32 / 255.0;
+            }
         }
     }
 
@@ -535,7 +525,7 @@ fn parse_yolo26_pose_output(
     Ok(persons)
 }
 
-fn crop_rgb_clamped(rgb: &RgbImage, rect: BackgroundRect) -> Option<RgbImage> {
+fn clamped_box(rgb: &RgbImage, rect: BackgroundRect) -> Option<(u32, u32, u32, u32)> {
     let (img_w, img_h) = (rgb.width() as i32, rgb.height() as i32);
     let left = rect.x.clamp(0, img_w);
     let top = rect.y.clamp(0, img_h);
@@ -546,17 +536,18 @@ fn crop_rgb_clamped(rgb: &RgbImage, rect: BackgroundRect) -> Option<RgbImage> {
     if w == 0 || h == 0 {
         return None;
     }
-    Some(image::imageops::crop_imm(rgb, left as u32, top as u32, w, h).to_image())
+    Some((left as u32, top as u32, w, h))
 }
 
 /// ConvNeXt-Tiny 预处理：短边等比缩放到 `ceil(image_size * 1.14)` → 中心裁剪 → ImageNet 归一化。
 fn run_orientation(
     ori: &OrientationSession,
-    person_crop: &RgbImage,
+    rgb: &RgbImage,
+    person_crop: (u32, u32, u32, u32),
 ) -> Result<(OrientationClass, f32)> {
     let image_size = ori.image_size;
     let resize_short = (image_size as f64 * 1.14 + 0.9999) as u32;
-    let (cw, ch) = (person_crop.width().max(1), person_crop.height().max(1));
+    let (_, _, cw, ch) = person_crop;
     let (rw, rh) = if cw <= ch {
         let new_h = ((ch as f64 * resize_short as f64) / cw as f64)
             .round()
@@ -568,10 +559,7 @@ fn run_orientation(
             .max(image_size as f64) as u32;
         (new_w, resize_short)
     };
-    let resized = image::imageops::resize(person_crop, rw, rh, FilterType::Triangle);
-    let crop_x = (rw.saturating_sub(image_size)) / 2;
-    let crop_y = (rh.saturating_sub(image_size)) / 2;
-    let cropped = image::imageops::crop_imm(&resized, crop_x, crop_y, image_size, image_size);
+    let cropped = resize_center(rgb, person_crop, (rw, rh), (image_size, image_size));
 
     let side = image_size as usize;
     let mut tensor = Array4::<f32>::zeros((1, 3, side, side));

@@ -4,6 +4,7 @@ pub mod geometry;
 pub mod ort_engine;
 pub mod overlay;
 pub mod pose;
+mod resize;
 
 use std::path::Path;
 use std::sync::Arc;

@@ -123,6 +123,14 @@ pub fn detect_saliency_fallback(
         }
     };
 
+    detect_saliency_rgb(&rgb, viewport, include_debug)
+}
+
+pub(super) fn detect_saliency_rgb(
+    rgb: &image::RgbImage,
+    viewport: ViewportSize,
+    include_debug: bool,
+) -> VisualRegion {
     let image_size = (rgb.width(), rgb.height());
     if image_size.0 == 0 || image_size.1 == 0 {
         return VisualRegion::empty(image_size, "无效图片尺寸");
@@ -131,7 +139,7 @@ pub fn detect_saliency_fallback(
     let scale = (128.0 / image_size.0 as f64).min(128.0 / image_size.1 as f64);
     let sample_w = ((image_size.0 as f64) * scale).round().max(1.0) as u32;
     let sample_h = ((image_size.1 as f64) * scale).round().max(1.0) as u32;
-    let sample = image::imageops::resize(&rgb, sample_w, sample_h, FilterType::Triangle);
+    let sample = image::imageops::resize(rgb, sample_w, sample_h, FilterType::Triangle);
 
     let mut total_weight = 0.0_f64;
     let mut min_weight = 0.0_f64;

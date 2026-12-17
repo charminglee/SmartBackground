@@ -137,7 +137,7 @@ pub fn load_oriented_rgb(path: &Path) -> Result<RgbImage> {
     let mut dynamic = image::DynamicImage::from_decoder(decoder)
         .with_context(|| format!("解码图片像素失败：{}", path.display()))?;
     dynamic.apply_orientation(orientation);
-    Ok(dynamic.to_rgb8())
+    Ok(dynamic.into_rgb8())
 }
 
 #[cfg(test)]
