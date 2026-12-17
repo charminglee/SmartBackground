@@ -92,18 +92,38 @@ impl OrtVisualDetector {
         let prefer_half = !requested_device
             .trim()
             .eq_ignore_ascii_case("directml-fp32");
+        let (pose, orientation) = std::thread::scope(|scope| {
+            let orientation = orientation_spec
+                .as_ref()
+                .filter(|(path, _, _)| path.is_file())
+                .map(|(path, _, _)| {
+                    scope.spawn(|| create_session(&env, path, use_directml, prefer_half))
+                });
+            let pose = create_session(&env, &pose_path, use_directml, prefer_half);
+            let orientation = orientation.map(|task| {
+                task.join()
+                    .unwrap_or_else(|_| Err(anyhow!("朝向模型初始化线程异常退出")))
+            });
+            (pose, orientation)
+        });
         let (pose_session, backend_label, pose_path) =
-            create_session(&env, &pose_path, use_directml, prefer_half)
-                .with_context(|| format!("加载姿态模型失败：{}", pose_path.display()))?;
+            pose.with_context(|| format!("加载姿态模型失败：{}", pose_path.display()))?;
 
         let score_threshold = score_threshold.clamp(0.05, 0.95);
         let mut version = format!(
             "v1:{:?}:{backend_label}:{pose_input_size}:{score_threshold}",
             ImageKey::read(&pose_path).ok()
         );
-        let orientation = match orientation_spec {
-            Some((ori_path, image_size, class_names)) if ori_path.is_file() => {
-                match create_session(&env, &ori_path, backend_label != "ort-cpu", prefer_half) {
+        let orientation = match orientation_spec.zip(orientation) {
+            Some(((ori_path, image_size, class_names), mut result)) => {
+                // 姿态回退 CPU 时，朝向也沿用原来的 CPU 策略。
+                if backend_label == "ort-cpu"
+                    && matches!(&result, Ok((_, backend, _)) if *backend != "ort-cpu")
+                {
+                    drop(result);
+                    result = create_session(&env, &ori_path, false, false);
+                }
+                match result {
                     Ok((session, ori_backend, ori_path)) => {
                         info!(
                             "朝向分类模型已就绪：{}（{ori_backend}，输入 {}×{}，类别 {:?}）",
@@ -128,7 +148,7 @@ impl OrtVisualDetector {
                     }
                 }
             }
-            _ => {
+            None => {
                 warn!("未找到朝向分类 ONNX 模型，将仅使用姿态裁剪");
                 None
             }
