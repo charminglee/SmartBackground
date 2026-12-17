@@ -62,11 +62,13 @@ pub(super) fn resize_center(
                         *v += byte as f32 * weight;
                     }
                 }
-                for (pixel, tap) in row.chunks_exact_mut(3).zip(&xs) {
+                for (pixel, tap) in row.as_chunks_mut::<3>().0.iter_mut().zip(&xs) {
                     let mut channels = [0.0f32; 3];
                     let start = tap.offset * 3;
                     for (rgb, &weight) in line[start..start + tap.weights.len() * 3]
-                        .chunks_exact(3)
+                        .as_chunks::<3>()
+                        .0
+                        .iter()
                         .zip(&tap.weights)
                     {
                         for c in 0..3 {
