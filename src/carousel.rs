@@ -1,6 +1,8 @@
 //! 多客户端背景轮播状态机、裁剪结果缓存与全休眠省电调度。
 
+use lru::LruCache;
 use std::collections::{HashMap, HashSet};
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -12,7 +14,7 @@ use tokio::time::{Instant, sleep_until};
 use tracing::{debug, info, warn};
 
 use crate::config::AppConfig;
-use crate::gallery::{collect_images, probe_oriented_dimensions};
+use crate::gallery::{ImageKey, collect_images, probe_oriented_dimensions};
 use crate::vision::{VisualDetector, VisualRegion, crop_for_viewport};
 
 const MAX_CACHE_ENTRIES: usize = 128;
@@ -25,7 +27,7 @@ pub struct WelcomeInfo {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct CacheKey {
-    path: PathBuf,
+    image: ImageKey,
     viewport: ViewportSize,
     debug: bool,
 }
@@ -33,7 +35,7 @@ struct CacheKey {
 #[derive(Debug, Clone)]
 struct CurrentSlot {
     generation: u64,
-    path: PathBuf,
+    image: ImageKey,
     image_size: (u32, u32),
 }
 
@@ -41,6 +43,7 @@ struct ClientSession {
     viewport: ViewportSize,
     debug: bool,
     suspended: bool,
+    last_generation: Option<u64>,
     tx: mpsc::Sender<ServerEvent>,
 }
 
@@ -160,8 +163,9 @@ struct CarouselActor {
     images: Vec<PathBuf>,
     generation: u64,
     current: Option<CurrentSlot>,
+    next: Option<CurrentSlot>,
     clients: HashMap<u64, ClientSession>,
-    cache: HashMap<CacheKey, VisualRegion>,
+    cache: LruCache<CacheKey, Arc<VisualRegion>>,
     in_flight: HashSet<(u64, CacheKey)>,
     next_rotation: Option<Instant>,
 }
@@ -188,8 +192,9 @@ async fn run_carousel_actor(
         images,
         generation: 0,
         current: None,
+        next: None,
         clients: HashMap::new(),
-        cache: HashMap::new(),
+        cache: LruCache::new(NonZeroUsize::new(MAX_CACHE_ENTRIES).unwrap()),
         in_flight: HashSet::new(),
         next_rotation: None,
     };
@@ -265,6 +270,7 @@ impl CarouselActor {
         }
         self.switch_to_random_image();
         self.next_rotation = Some(Instant::now() + self.rotation_duration());
+        self.prefetch_next();
     }
 
     fn handle_command(&mut self, cmd: CarouselCmd) {
@@ -287,6 +293,7 @@ impl CarouselActor {
                         viewport,
                         debug,
                         suspended: false,
+                        last_generation: None,
                         tx,
                     },
                 );
@@ -364,15 +371,21 @@ impl CarouselActor {
                 region,
             } => {
                 self.in_flight.remove(&(generation, key.clone()));
-                if self.cache.len() >= MAX_CACHE_ENTRIES {
-                    self.cache.clear();
+                if !self
+                    .current
+                    .iter()
+                    .chain(self.next.iter())
+                    .any(|slot| slot.generation == generation && slot.image == key.image)
+                {
+                    return;
                 }
-                self.cache.insert(key.clone(), region.clone());
+                let region = Arc::new(region);
+                self.cache.put(key.clone(), Arc::clone(&region));
 
-                let Some(current) = &self.current else {
+                let Some(current) = self.current.clone() else {
                     return;
                 };
-                if current.generation != generation || current.path != key.path {
+                if current.generation != generation || current.image != key.image {
                     return;
                 }
 
@@ -391,10 +404,12 @@ impl CarouselActor {
                 }
             }
         }
+        self.prefetch_next();
     }
 
     fn reload_gallery(&mut self) {
         self.images = collect_images(&self.config);
+        self.next = None;
         self.cache.clear();
         self.in_flight.clear();
         info!("已重新扫描背景图库：{} 张", self.images.len());
@@ -406,60 +421,109 @@ impl CarouselActor {
             return;
         }
 
-        let keep_current = self
-            .current
-            .as_ref()
-            .is_some_and(|slot| self.images.iter().any(|path| path == &slot.path));
+        let keep_current = self.current.as_ref().is_some_and(|slot| {
+            self.images
+                .iter()
+                .any(|path| std::path::absolute(path).is_ok_and(|p| p == slot.image.path))
+                && ImageKey::read(&slot.image.path).as_ref().ok() == Some(&slot.image)
+        });
         if !keep_current {
+            self.current = None;
             self.switch_to_random_image();
         }
         self.sync_rotation_schedule();
     }
 
+    fn pick_next(&self) -> Option<CurrentSlot> {
+        let total = self.images.len();
+        if total == 0 {
+            return None;
+        }
+        let start = rand::rng().random_range(0..total);
+        for offset in 0..total {
+            let path = &self.images[(start + offset) % total];
+            let Ok(image) = ImageKey::read(path) else {
+                continue;
+            };
+            if total > 1
+                && self
+                    .current
+                    .as_ref()
+                    .is_some_and(|slot| slot.image.path == image.path)
+            {
+                continue;
+            }
+            match probe_oriented_dimensions(path) {
+                Ok(image_size) if image_size.0 > 0 && image_size.1 > 0 => {
+                    return Some(CurrentSlot {
+                        generation: self.generation + 1,
+                        image,
+                        image_size,
+                    });
+                }
+                Ok(_) => warn!("跳过尺寸为 0 的背景图：{}", path.display()),
+                Err(error) => warn!("跳过无法读取的背景图：{}：{error:#}", path.display()),
+            }
+        }
+        None
+    }
+
+    fn prefetch_next(&mut self) {
+        if self.next_rotation.is_none()
+            || self.current.is_none()
+            || self
+                .in_flight
+                .iter()
+                .any(|(generation, _)| *generation == self.generation)
+        {
+            return;
+        }
+        if self.next.is_none() {
+            self.next = self.pick_next();
+        }
+        let Some(slot) = self.next.clone() else {
+            return;
+        };
+        let keys: HashSet<_> = self
+            .clients
+            .values()
+            .filter(|client| !client.suspended)
+            .map(|client| CacheKey {
+                image: slot.image.clone(),
+                viewport: client.viewport,
+                debug: client.debug,
+            })
+            .collect();
+        for key in keys {
+            if !self.cache.contains(&key) {
+                self.request_detection(slot.clone(), key);
+            }
+        }
+    }
+
     fn switch_to_random_image(&mut self) {
-        if self.images.is_empty() {
+        let next = self
+            .next
+            .take()
+            .filter(|slot| ImageKey::read(&slot.image.path).as_ref().ok() == Some(&slot.image))
+            .or_else(|| self.pick_next());
+        let Some(slot) = next else {
+            warn!("当前图库中没有可解码的背景图片");
             self.current = None;
             self.broadcast_cleared();
             return;
+        };
+        self.generation = slot.generation;
+        self.current = Some(slot);
+        let ids: Vec<u64> = self
+            .clients
+            .iter()
+            .filter(|(_, client)| !client.suspended)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in ids {
+            self.push_current_to_client(id);
         }
-
-        let current_path = self.current.as_ref().map(|slot| slot.path.clone());
-        let mut rng = rand::rng();
-        let total = self.images.len();
-        let start = rng.random_range(0..total);
-
-        for offset in 0..total {
-            let candidate = &self.images[(start + offset) % total];
-            if total > 1 && current_path.as_ref() == Some(candidate) {
-                continue;
-            }
-            match probe_oriented_dimensions(candidate) {
-                Ok(image_size) if image_size.0 > 0 && image_size.1 > 0 => {
-                    self.generation += 1;
-                    self.current = Some(CurrentSlot {
-                        generation: self.generation,
-                        path: candidate.clone(),
-                        image_size,
-                    });
-                    let ids: Vec<u64> = self
-                        .clients
-                        .iter()
-                        .filter(|(_, client)| !client.suspended)
-                        .map(|(id, _)| *id)
-                        .collect();
-                    for id in ids {
-                        self.push_current_to_client(id);
-                    }
-                    return;
-                }
-                Ok(_) => warn!("跳过尺寸为 0 的背景图：{}", candidate.display()),
-                Err(error) => warn!("跳过无法读取的背景图：{}：{error:#}", candidate.display()),
-            }
-        }
-
-        warn!("当前图库中没有可解码的背景图片");
-        self.current = None;
-        self.broadcast_cleared();
     }
 
     fn push_current_to_client(&mut self, id: u64) {
@@ -475,7 +539,7 @@ impl CarouselActor {
         };
 
         let key = CacheKey {
-            path: slot.path.clone(),
+            image: slot.image.clone(),
             viewport,
             debug,
         };
@@ -484,9 +548,11 @@ impl CarouselActor {
             return;
         }
 
-        // 先即时下发图心回退帧保证零阻塞，同时派发后台检测完成后同代补推精准裁剪框。
-        let fallback = VisualRegion::empty(slot.image_size, "后台正在计算视觉焦点……");
-        self.send_slot_with_region(id, slot.clone(), &fallback);
+        // 同图缩放或开关线框时保留上一帧，避免短暂跳回图心。
+        if client.last_generation != Some(slot.generation) {
+            let fallback = VisualRegion::empty(slot.image_size, "后台正在计算视觉焦点……");
+            self.send_slot_with_region(id, slot.clone(), &fallback);
+        }
         self.request_detection(slot, key);
     }
 
@@ -496,7 +562,7 @@ impl CarouselActor {
         }
         let detector = Arc::clone(&self.detector);
         let tx = self.self_tx.clone();
-        let path = slot.path;
+        let path = slot.image.path;
         let image_size = slot.image_size;
         let generation = slot.generation;
         tokio::spawn(async move {
@@ -522,8 +588,8 @@ impl CarouselActor {
         });
     }
 
-    fn send_slot_with_region(&self, id: u64, slot: CurrentSlot, region: &VisualRegion) {
-        let Some(client) = self.clients.get(&id) else {
+    fn send_slot_with_region(&mut self, id: u64, slot: CurrentSlot, region: &VisualRegion) {
+        let Some(client) = self.clients.get_mut(&id) else {
             return;
         };
         let actual_size = if region.image_size.0 > 0 && region.image_size.1 > 0 {
@@ -534,7 +600,7 @@ impl CarouselActor {
         let crop = crop_for_viewport(actual_size, region, client.viewport);
         let event = ServerEvent::BackgroundUpdated {
             generation: slot.generation,
-            path: slot.path,
+            path: slot.image.path,
             image_size: actual_size,
             crop,
             debug_overlay_png: if client.debug {
@@ -544,7 +610,9 @@ impl CarouselActor {
             },
             debug_status: region.debug_status.clone(),
         };
-        let _ = client.tx.try_send(event);
+        if client.tx.try_send(event).is_ok() {
+            client.last_generation = Some(slot.generation);
+        }
     }
 
     fn broadcast_cleared(&self) {

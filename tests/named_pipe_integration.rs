@@ -244,3 +244,72 @@ async fn rejects_mismatched_protocol_version() {
         .unwrap()
         .unwrap();
 }
+
+#[tokio::test]
+async fn prefetch_waits_for_rotation_and_sends_the_finished_crop_first() {
+    let dir = tempfile::tempdir().unwrap();
+    create_test_image(&dir.path().join("a.png"), 320, 160, true);
+    create_test_image(&dir.path().join("b.png"), 320, 160, false);
+    let config = AppConfig {
+        images_dir: Some(dir.path().to_owned()),
+        rotation_interval_secs: 1,
+        ..AppConfig::default()
+    };
+    let (shutdown, rx) = watch::channel(false);
+    let carousel = spawn_carousel(config, Arc::new(SaliencyDetector), rx);
+    let (tx, mut events) = tokio::sync::mpsc::channel(16);
+    let view = ViewportSize {
+        width: 1,
+        height: 1,
+    };
+    carousel.register_client(1, view, false, tx).await.unwrap();
+    let mut frames = Vec::new();
+    for _ in 0..2 {
+        frames.push(
+            timeout(Duration::from_secs(2), events.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+    }
+    let ServerEvent::BackgroundUpdated {
+        generation,
+        path,
+        crop,
+        ..
+    } = &frames[1]
+    else {
+        panic!()
+    };
+    assert_eq!(*generation, 1);
+    assert_ne!(crop.x, 80);
+    assert!(
+        timeout(Duration::from_millis(200), events.recv())
+            .await
+            .is_err()
+    );
+    let next = timeout(Duration::from_secs(2), events.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let ServerEvent::BackgroundUpdated {
+        generation: 2,
+        path: next_path,
+        crop: next_crop,
+        debug_status,
+        ..
+    } = next
+    else {
+        panic!()
+    };
+    assert_ne!(&next_path, path);
+    assert_ne!(next_crop.x, 80);
+    assert!(debug_status.contains("显著性回退检测完成"));
+    carousel.set_suspended(1, true).await;
+    assert!(
+        timeout(Duration::from_millis(1100), events.recv())
+            .await
+            .is_err()
+    );
+    shutdown.send(true).unwrap();
+}
