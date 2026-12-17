@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use image::{ImageBuffer, Rgb};
-use smart_background::carousel::spawn_carousel;
+use smart_background::carousel::{spawn_carousel, spawn_carousel_with_loader};
 use smart_background::config::AppConfig;
 use smart_background::ipc_server::serve_named_pipe;
 use smart_background::vision::SaliencyDetector;
@@ -64,7 +64,15 @@ async fn end_to_end_named_pipe_handshake_next_viewport_debug_and_suspend() {
     };
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    let carousel = spawn_carousel(config, Arc::new(SaliencyDetector), shutdown_rx.clone());
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+    let carousel = spawn_carousel_with_loader(
+        config,
+        move |_| {
+            ready_rx.blocking_recv().unwrap();
+            Arc::new(SaliencyDetector)
+        },
+        shutdown_rx.clone(),
+    );
     let server_pipe = pipe_name.clone();
     let server_task = tokio::spawn(async move {
         serve_named_pipe(server_pipe, carousel, shutdown_rx, None)
@@ -72,7 +80,7 @@ async fn end_to_end_named_pipe_handshake_next_viewport_debug_and_suspend() {
             .unwrap();
     });
 
-    // 1. 客户端连接与握手。
+    // 1. 客户端可提前连接，但初始化结束前不应收到 Welcome。
     let mut client = connect_pipe_with_retry(&pipe_name).await;
     write_frame(
         &mut client,
@@ -87,6 +95,17 @@ async fn end_to_end_named_pipe_handshake_next_viewport_debug_and_suspend() {
     )
     .await
     .unwrap();
+
+    let mut byte = [0u8; 1];
+    assert!(
+        timeout(
+            Duration::from_millis(100),
+            tokio::io::AsyncReadExt::read(&mut client, &mut byte)
+        )
+        .await
+        .is_err()
+    );
+    ready_tx.send(()).unwrap();
 
     let welcome: ServerEvent = timeout(Duration::from_secs(5), read_frame(&mut client))
         .await

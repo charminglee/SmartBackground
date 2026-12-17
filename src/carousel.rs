@@ -150,9 +150,24 @@ pub fn spawn_carousel(
     detector: Arc<dyn VisualDetector>,
     shutdown_rx: watch::Receiver<bool>,
 ) -> CarouselHandle {
+    spawn_carousel_with_loader(config, move |_| detector, shutdown_rx)
+}
+
+/// 先返回管道所需的句柄，等模型和图库均就绪后再处理排队的注册请求。
+pub fn spawn_carousel_with_loader(
+    config: AppConfig,
+    load_detector: impl FnOnce(&AppConfig) -> Arc<dyn VisualDetector> + Send + 'static,
+    shutdown_rx: watch::Receiver<bool>,
+) -> CarouselHandle {
     let (tx, rx) = mpsc::channel(128);
     let handle = CarouselHandle { tx: tx.clone() };
-    tokio::spawn(run_carousel_actor(config, detector, tx, rx, shutdown_rx));
+    tokio::spawn(run_carousel_actor(
+        config,
+        load_detector,
+        tx,
+        rx,
+        shutdown_rx,
+    ));
     handle
 }
 
@@ -172,12 +187,25 @@ struct CarouselActor {
 
 async fn run_carousel_actor(
     config: AppConfig,
-    detector: Arc<dyn VisualDetector>,
+    load_detector: impl FnOnce(&AppConfig) -> Arc<dyn VisualDetector> + Send + 'static,
     self_tx: mpsc::Sender<CarouselCmd>,
     mut rx: mpsc::Receiver<CarouselCmd>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
-    let images = collect_images(&config);
+    let detector_config = config.clone();
+    let gallery_config = config.clone();
+    let (detector, images) = tokio::join!(
+        tokio::task::spawn_blocking(move || load_detector(&detector_config)),
+        tokio::task::spawn_blocking(move || collect_images(&gallery_config)),
+    );
+    let detector = detector.unwrap_or_else(|error| {
+        warn!("视觉引擎初始化任务异常，回退显著性检测：{error}");
+        Arc::new(crate::vision::SaliencyDetector)
+    });
+    let images = images.unwrap_or_else(|error| {
+        warn!("图库初始化任务异常，使用空图库：{error}");
+        Vec::new()
+    });
     info!(
         "背景轮播状态机已初始化：图库 {} 张，视觉后端 {}，轮换间隔 {} 秒",
         images.len(),

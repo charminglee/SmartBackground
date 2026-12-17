@@ -10,7 +10,7 @@ use tracing_subscriber::EnvFilter;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 
-use smart_background::carousel::spawn_carousel;
+use smart_background::carousel::spawn_carousel_with_loader;
 use smart_background::config::{default_config_path, load_or_create_config, logs_dir};
 use smart_background::ipc_server::serve_named_pipe;
 use smart_background::vision::build_detector;
@@ -98,8 +98,8 @@ async fn main() -> Result<()> {
     info!("模型目录：{}", config.effective_models_dir().display());
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    let detector = build_detector(&config);
-    let carousel = spawn_carousel(config.clone(), detector, shutdown_rx.clone());
+    let pipe_name = config.pipe_name.clone();
+    let carousel = spawn_carousel_with_loader(config, build_detector, shutdown_rx.clone());
 
     if let Some(parent_pid) = cli.parent_pid {
         let parent_tx = shutdown_tx.clone();
@@ -119,8 +119,7 @@ async fn main() -> Result<()> {
         }
     });
 
-    if let Err(error) =
-        serve_named_pipe(config.pipe_name, carousel, shutdown_rx, cli.idle_exit_secs).await
+    if let Err(error) = serve_named_pipe(pipe_name, carousel, shutdown_rx, cli.idle_exit_secs).await
     {
         error!("{error:#}");
         let _ = shutdown_tx.send(true);
