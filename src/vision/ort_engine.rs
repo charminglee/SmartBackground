@@ -84,15 +84,19 @@ impl OrtVisualDetector {
             .build()
             .map_err(|error| anyhow!("初始化 ONNX Runtime 环境失败：{error}"))?;
 
-        let (pose_session, actual_directml) = create_session(&env, &pose_path, use_directml)
-            .with_context(|| format!("加载姿态模型失败：{}", pose_path.display()))?;
+        let prefer_half = !requested_device
+            .trim()
+            .eq_ignore_ascii_case("directml-fp32");
+        let (pose_session, backend_label, pose_path) =
+            create_session(&env, &pose_path, use_directml, prefer_half)
+                .with_context(|| format!("加载姿态模型失败：{}", pose_path.display()))?;
 
         let orientation = match orientation_spec {
             Some((ori_path, image_size, class_names)) if ori_path.is_file() => {
-                match create_session(&env, &ori_path, actual_directml) {
-                    Ok((session, _)) => {
+                match create_session(&env, &ori_path, backend_label != "ort-cpu", prefer_half) {
+                    Ok((session, ori_backend, ori_path)) => {
                         info!(
-                            "朝向分类模型已就绪：{}（输入 {}×{}，类别 {:?}）",
+                            "朝向分类模型已就绪：{}（{ori_backend}，输入 {}×{}，类别 {:?}）",
                             ori_path.display(),
                             image_size,
                             image_size,
@@ -116,11 +120,6 @@ impl OrtVisualDetector {
             }
         };
 
-        let backend_label = if actual_directml {
-            "ort-directml"
-        } else {
-            "ort-cpu"
-        };
         info!(
             "ONNX 视觉引擎已启动（后端：{backend_label}，姿态模型：{}，输入：{pose_input_size}×{pose_input_size}）",
             pose_path.display()
@@ -304,23 +303,33 @@ fn create_session(
     env: &Environment,
     model_path: &Path,
     try_directml: bool,
-) -> Result<(Session, bool)> {
+    prefer_half: bool,
+) -> Result<(Session, &'static str, PathBuf)> {
     if try_directml {
-        let dml_attempt = (|| -> Result<Session> {
+        let directml = |path: &Path| -> Result<Session> {
             let mut builder = Session::builder(env)
                 .map_err(|e| anyhow!("{e}"))?
                 .with_memory_pattern(false)
                 .map_err(|e| anyhow!("{e}"))?
                 .with_parallel_execution(false)
                 .map_err(|e| anyhow!("{e}"))?
-                .with_execution_providers([ep::DirectML::default().build()])
+                .with_execution_providers([ep::DirectML::default().build().error_on_failure()])
                 .map_err(|e| anyhow!("{e}"))?;
-            builder
-                .commit_from_file(model_path)
-                .map_err(|e| anyhow!("{e}"))
-        })();
-        match dml_attempt {
-            Ok(session) => return Ok((session, true)),
+            builder.commit_from_file(path).map_err(|e| anyhow!("{e}"))
+        };
+        let half = model_path.with_extension("fp16.onnx");
+        if prefer_half
+            && let Ok(half_time) = half.metadata().and_then(|m| m.modified())
+            && let Ok(source_time) = model_path.metadata().and_then(|m| m.modified())
+            && half_time >= source_time
+        {
+            match directml(&half) {
+                Ok(session) => return Ok((session, "ort-directml-fp16", half)),
+                Err(error) => warn!("{} 加载失败，改用 FP32：{error}", half.display()),
+            }
+        }
+        match directml(model_path) {
+            Ok(session) => return Ok((session, "ort-directml", model_path.to_owned())),
             Err(error) => {
                 warn!("DirectML 初始化失败，自动回退 CPU 执行：{error}");
             }
@@ -331,7 +340,7 @@ fn create_session(
     let cpu_session = builder
         .commit_from_file(model_path)
         .map_err(|error| anyhow!("CPU 会话初始化失败：{error}"))?;
-    Ok((cpu_session, false))
+    Ok((cpu_session, "ort-cpu", model_path.to_owned()))
 }
 
 fn select_use_directml(requested: &str) -> bool {
@@ -340,7 +349,7 @@ fn select_use_directml(requested: &str) -> bool {
         info!("配置指定使用 CPU 推理");
         return false;
     }
-    if req == "directml" || req == "gpu" {
+    if matches!(req.as_str(), "directml" | "directml-fp32" | "gpu") {
         info!("配置指定优先使用 DirectML GPU 推理");
         return true;
     }

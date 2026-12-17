@@ -27,7 +27,7 @@ pub struct AppConfig {
     pub pipe_name: String,
     /// ONNX 模型目录（缺省直接查找可执行文件同级目录或其旁边的 `models/`）。
     pub models_dir: Option<PathBuf>,
-    /// 推理设备选择：`auto`（自动显存判定 DirectML／CPU）、`directml` 或 `cpu`。
+    /// 推理设备选择：`auto`（自动显存判定 DirectML／CPU）、`directml`、`directml-fp32` 或 `cpu`。
     pub device: String,
     /// 姿态检测人物置信度阈值。
     pub score_threshold: f32,

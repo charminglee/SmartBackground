@@ -30,7 +30,7 @@ struct Cli {
     /// 临时覆盖 ONNX 模型目录（缺省直接查找可执行文件旁边）。
     #[arg(long)]
     models_dir: Option<PathBuf>,
-    /// 临时覆盖推理设备（auto／directml／cpu）。
+    /// 临时覆盖推理设备（auto／directml／directml-fp32／cpu，GPU 默认优先加载 FP16 副本）。
     #[arg(long)]
     device: Option<String>,
     /// 临时覆盖命名管道名称。
