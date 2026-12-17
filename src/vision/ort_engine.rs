@@ -16,13 +16,17 @@ use serde::Deserialize;
 use smart_background_protocol::{BackgroundRect, ViewportSize};
 use tracing::{info, warn};
 
-use crate::gallery::load_oriented_rgb;
+use crate::gallery::{ImageKey, load_oriented_rgb};
 use crate::vision::VisualDetector;
-use crate::vision::geometry::{VisualRegion, detect_saliency_fallback, detect_saliency_rgb};
+use crate::vision::cache::{Analysis, AnalysisCache};
+use crate::vision::geometry::{
+    VisualRegion, crop_for_viewport, detect_saliency_fallback, detect_saliency_rgb,
+    render_debug_overlay_png,
+};
 use crate::vision::overlay::render_pose_overlay_png;
 use crate::vision::pose::{
     BodyRegions, DetectedPerson, Keypoint, ORIENTATION_CONFIDENCE_THRESHOLD, OrientationClass,
-    analyze_persons_and_compute_crop,
+    compute_crop, prepare_regions,
 };
 use crate::vision::resize::resize_center;
 
@@ -59,6 +63,7 @@ struct OrientationSession {
 /// 纯 Rust ONNX Runtime 视觉检测器（支持 DirectML 硬件加速与 CPU 自动回退）。
 pub struct OrtVisualDetector {
     _env: Environment,
+    cache: Mutex<AnalysisCache>,
     pose_session: Mutex<Session>,
     pose_input_size: u32,
     orientation: Option<OrientationSession>,
@@ -91,6 +96,11 @@ impl OrtVisualDetector {
             create_session(&env, &pose_path, use_directml, prefer_half)
                 .with_context(|| format!("加载姿态模型失败：{}", pose_path.display()))?;
 
+        let score_threshold = score_threshold.clamp(0.05, 0.95);
+        let mut version = format!(
+            "v1:{:?}:{backend_label}:{pose_input_size}:{score_threshold}",
+            ImageKey::read(&pose_path).ok()
+        );
         let orientation = match orientation_spec {
             Some((ori_path, image_size, class_names)) if ori_path.is_file() => {
                 match create_session(&env, &ori_path, backend_label != "ort-cpu", prefer_half) {
@@ -102,6 +112,10 @@ impl OrtVisualDetector {
                             image_size,
                             class_names
                         );
+                        version.push_str(&format!(
+                            ":{:?}:{ori_backend}:{image_size}:{class_names:?}",
+                            ImageKey::read(&ori_path).ok()
+                        ));
                         Some(OrientationSession {
                             session: Mutex::new(session),
                             image_size,
@@ -127,10 +141,11 @@ impl OrtVisualDetector {
 
         Ok(Self {
             _env: env,
+            cache: Mutex::new(AnalysisCache::open(&crate::config::home_dir(), version)),
             pose_session: Mutex::new(pose_session),
             pose_input_size,
             orientation,
-            score_threshold: score_threshold.clamp(0.05, 0.95),
+            score_threshold,
             backend_label,
         })
     }
@@ -142,41 +157,109 @@ impl OrtVisualDetector {
         viewport: ViewportSize,
         include_debug: bool,
     ) -> Result<(Vec<DetectedPerson>, VisualRegion)> {
-        let started = Instant::now();
-        let rgb = load_oriented_rgb(path)?;
-        let image_size = (rgb.width(), rgb.height());
-        if image_size.0 == 0 || image_size.1 == 0 {
-            bail!("图片像素尺寸无效：{}", path.display());
-        }
+        self.analyze(path, viewport, include_debug, true)
+    }
 
-        let mut persons = self.run_pose(&rgb)?;
-        if let Some(ori) = &self.orientation {
-            for person in &mut persons {
-                if let Some(crop) = clamped_box(&rgb, person.person_box) {
-                    match run_orientation(ori, &rgb, crop) {
+    fn analyze(
+        &self,
+        path: &Path,
+        viewport: ViewportSize,
+        include_debug: bool,
+        require_orientation: bool,
+    ) -> Result<(Vec<DetectedPerson>, VisualRegion)> {
+        let started = Instant::now();
+        let key = ImageKey::read(path)?;
+        let mut rgb = None;
+        // 只串行化同图的请求，预取下一张不会阻塞当前图片的缓存读取。
+        let entry = self
+            .cache
+            .lock()
+            .map_err(|_| anyhow!("推理缓存锁已损坏"))?
+            .entry(&key);
+        let mut cached = entry.lock().map_err(|_| anyhow!("图片分析锁已损坏"))?;
+        let mut changed = cached.is_none();
+        let mut analysis = if let Some(hit) = cached.clone() {
+            hit
+        } else {
+            let image = load_oriented_rgb(path)?;
+            let size = image.dimensions();
+            if size.0 == 0 || size.1 == 0 {
+                bail!("图片像素尺寸无效：{}", path.display());
+            }
+            let mut persons = self.run_pose(&image)?;
+            if persons.is_empty() {
+                Analysis::Saliency(detect_saliency_rgb(&image, viewport, false))
+            } else {
+                prepare_regions(&mut persons, size);
+                rgb = Some(image);
+                Analysis::People {
+                    size,
+                    persons,
+                    classified: false,
+                }
+            }
+        };
+
+        if let Analysis::People {
+            size,
+            persons,
+            classified,
+        } = &mut analysis
+            && !*classified
+            && let Some(ori) = &self.orientation
+            && (require_orientation || !compute_crop(persons, *size, viewport).1)
+        {
+            let image = match rgb {
+                Some(image) => image,
+                None => load_oriented_rgb(path)?,
+            };
+            *classified = true;
+            for p in persons.iter_mut() {
+                if let Some(area) = clamped_box(&image, p.person_box) {
+                    match run_orientation(ori, &image, area) {
                         Ok((class, conf)) => {
-                            person.orientation = class;
-                            person.orientation_confidence = conf;
+                            p.orientation = class;
+                            p.orientation_confidence = conf;
                         }
                         Err(error) => {
+                            *classified = false;
                             warn!("单人朝向分类失败：{error:#}");
                         }
                     }
                 }
             }
+            changed = true;
         }
-
-        if persons.is_empty() {
-            let mut fallback = detect_saliency_rgb(&rgb, viewport, include_debug);
-            fallback.debug_status = format!(
-                "{} 未检测到人物（{:.0}ms），已回退显著性检测",
-                self.backend_label,
-                started.elapsed().as_secs_f64() * 1000.0
-            );
-            return Ok((persons, fallback));
+        if changed && ImageKey::read(path).as_ref().ok() == Some(&key) {
+            self.cache
+                .lock()
+                .map_err(|_| anyhow!("推理缓存锁已损坏"))?
+                .persist(&key, &analysis);
+            *cached = Some(analysis.clone());
         }
+        drop(cached);
 
-        let crop = analyze_persons_and_compute_crop(&mut persons, image_size, viewport);
+        let (image_size, persons, classified) = match analysis {
+            Analysis::People {
+                size,
+                persons,
+                classified,
+            } => (size, persons, classified),
+            Analysis::Saliency(mut fallback) => {
+                if include_debug {
+                    let bounds = crop_for_viewport(fallback.image_size, &fallback, viewport);
+                    fallback.debug_overlay_png =
+                        render_debug_overlay_png(fallback.image_size, fallback.bounds, bounds);
+                }
+                fallback.debug_status = format!(
+                    "{} 未检测到人物（{:.0}ms），已回退显著性检测",
+                    self.backend_label,
+                    started.elapsed().as_secs_f64() * 1000.0
+                );
+                return Ok((Vec::new(), fallback));
+            }
+        };
+        let (crop, _) = compute_crop(&persons, image_size, viewport);
         let debug_overlay_png = if include_debug {
             render_pose_overlay_png(image_size, &persons, crop)
         } else {
@@ -197,7 +280,11 @@ impl OrtVisualDetector {
             "{} 检测到 {} 人 [{}]（{:.0}ms）",
             self.backend_label,
             persons.len(),
-            orientations_summary.join("、"),
+            if classified {
+                orientations_summary.join("、")
+            } else {
+                "未分类".to_owned()
+            },
             started.elapsed().as_secs_f64() * 1000.0
         );
 
@@ -254,7 +341,7 @@ impl VisualDetector for OrtVisualDetector {
         viewport: ViewportSize,
         include_debug: bool,
     ) -> VisualRegion {
-        match self.detect_detailed(path, viewport, include_debug) {
+        match self.analyze(path, viewport, include_debug, include_debug) {
             Ok((_, region)) => region,
             Err(error) => {
                 warn!(

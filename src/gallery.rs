@@ -10,6 +10,28 @@ use tracing::warn;
 
 use crate::config::AppConfig;
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct ImageKey {
+    pub path: PathBuf,
+    size: u64,
+    modified: std::time::SystemTime,
+}
+
+impl ImageKey {
+    pub fn read(path: &Path) -> std::io::Result<Self> {
+        let metadata = path.metadata()?;
+        Ok(Self {
+            path: std::path::absolute(path)?,
+            size: metadata.len(),
+            modified: metadata.modified()?,
+        })
+    }
+
+    pub fn stamp(&self) -> String {
+        format!("{}:{:?}", self.size, self.modified)
+    }
+}
+
 fn is_supported_image(path: &Path) -> bool {
     let Some(ext) = path.extension().and_then(|value| value.to_str()) else {
         return false;

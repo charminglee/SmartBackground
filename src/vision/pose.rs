@@ -1,5 +1,6 @@
 //! 姿态关键点补全、胸／髋区域估算与朝向优先裁剪几何算法（精确对齐原 Python 逻辑）。
 
+use serde::{Deserialize, Serialize};
 use smart_background_protocol::{BackgroundRect, ViewportSize};
 
 /// 关键点有效置信度阈值。
@@ -34,7 +35,7 @@ pub const SKELETON_EDGES: [(usize, usize); 12] = [
 ];
 
 /// 单个关键点坐标与置信度。
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
 pub struct Keypoint {
     pub x: f32,
     pub y: f32,
@@ -49,7 +50,7 @@ impl Keypoint {
 }
 
 /// 人物朝向分类。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum OrientationClass {
     Front,
     Back,
@@ -75,14 +76,14 @@ impl OrientationClass {
 }
 
 /// 估计的人物胸部与髋部区域框。
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct BodyRegions {
     pub chest: Option<BackgroundRect>,
     pub hip: Option<BackgroundRect>,
 }
 
 /// 单个检测到的人物。
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DetectedPerson {
     pub person_box: BackgroundRect,
     pub confidence: f32,
@@ -258,20 +259,35 @@ pub fn analyze_persons_and_compute_crop(
     image_size: (u32, u32),
     viewport: ViewportSize,
 ) -> BackgroundRect {
+    prepare_regions(persons, image_size);
+    compute_crop(persons, image_size, viewport).0
+}
+
+pub(super) fn prepare_regions(persons: &mut [DetectedPerson], image_size: (u32, u32)) {
     for person in persons.iter_mut() {
         complete_shoulder_keypoints(&mut person.keypoints, person.person_box, image_size);
         person.regions = estimate_body_regions(&person.keypoints, image_size);
     }
+}
 
+/// 同时返回目标区域是否能全部放入视口，能放下时无需朝向分类。
+pub(super) fn compute_crop(
+    persons: &[DetectedPerson],
+    image_size: (u32, u32),
+    viewport: ViewportSize,
+) -> (BackgroundRect, bool) {
     let (img_w, img_h) = (image_size.0 as i32, image_size.1 as i32);
     let viewport = viewport.normalized();
     if img_w <= 0 || img_h <= 0 {
-        return BackgroundRect {
-            x: 0,
-            y: 0,
-            width: 0,
-            height: 0,
-        };
+        return (
+            BackgroundRect {
+                x: 0,
+                y: 0,
+                width: 0,
+                height: 0,
+            },
+            true,
+        );
     }
 
     let viewport_ratio = viewport.width as f64 / viewport.height as f64;
@@ -317,22 +333,28 @@ pub fn analyze_persons_and_compute_crop(
     }
 
     let Some((t_left, t_top, t_right, t_bottom)) = union_bounds(&all_regions) else {
-        return BackgroundRect {
-            x: position_crop_axis(img_w as f64 / 2.0, img_w as f64 / 2.0, img_w, crop_w, None),
-            y: position_crop_axis(img_h as f64 / 2.0, img_h as f64 / 2.0, img_h, crop_h, None),
-            width: crop_w,
-            height: crop_h,
-        };
+        return (
+            BackgroundRect {
+                x: position_crop_axis(img_w as f64 / 2.0, img_w as f64 / 2.0, img_w, crop_w, None),
+                y: position_crop_axis(img_h as f64 / 2.0, img_h as f64 / 2.0, img_h, crop_h, None),
+                width: crop_w,
+                height: crop_h,
+            },
+            true,
+        );
     };
 
     let all_fit = (t_right - t_left) <= crop_w as f64 && (t_bottom - t_top) <= crop_h as f64;
     if !all_fit && let Some((h_left, h_top, h_right, h_bottom)) = union_bounds(&back_hips) {
-        return BackgroundRect {
-            x: position_crop_axis(h_left, h_right, img_w, crop_w, None),
-            y: position_crop_axis(h_top, h_bottom, img_h, crop_h, None),
-            width: crop_w,
-            height: crop_h,
-        };
+        return (
+            BackgroundRect {
+                x: position_crop_axis(h_left, h_right, img_w, crop_w, None),
+                y: position_crop_axis(h_top, h_bottom, img_h, crop_h, None),
+                width: crop_w,
+                height: crop_h,
+            },
+            false,
+        );
     }
 
     let priority_bounds = union_bounds(&priority_boxes);
@@ -354,12 +376,15 @@ pub fn analyze_persons_and_compute_crop(
         }
     }
 
-    BackgroundRect {
-        x: crop_x,
-        y: crop_y,
-        width: crop_w,
-        height: crop_h,
-    }
+    (
+        BackgroundRect {
+            x: crop_x,
+            y: crop_y,
+            width: crop_w,
+            height: crop_h,
+        },
+        all_fit,
+    )
 }
 
 #[cfg(test)]

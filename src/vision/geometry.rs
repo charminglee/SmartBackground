@@ -11,12 +11,13 @@ use tracing::warn;
 use crate::gallery::load_oriented_rgb;
 
 /// 视觉区域检测结果（与 Stage 2 ONNX 引擎共用同一结构）。
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct VisualRegion {
     pub image_size: (u32, u32),
     pub bounds: Option<BackgroundRect>,
     pub detected: bool,
     pub has_crop: bool,
+    #[serde(skip)]
     pub debug_overlay_png: Option<Vec<u8>>,
     pub debug_status: String,
 }

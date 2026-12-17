@@ -1,5 +1,6 @@
 //! 视觉推理后端抽象：优先加载 ort ONNX 引擎，模型不可用时自动无缝回退显著性检测。
 
+mod cache;
 pub mod geometry;
 pub mod ort_engine;
 pub mod overlay;
